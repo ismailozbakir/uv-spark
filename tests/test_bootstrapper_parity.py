@@ -394,6 +394,69 @@ $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
 
 
 # ---------------------------------------------------------------------------
+# Platform-flag dedup guard (--platforms windows,windows)
+# ---------------------------------------------------------------------------
+
+# The PS1 platform-resolution block, extracted verbatim from bootstrap.ps1 so
+# the guard exercises the code that actually ships (the same pattern the
+# lifecycle tests use for PS1_ROLLBACK_CMD). It spans the comma-split of
+# -Platforms through the CI-matrix join; the driver below supplies the only
+# inputs it needs ($RawPlatforms plus a Fail-Usage stub, because Fail-Usage
+# itself lives after the CLI marker the prefix cut stops at).
+# The trailing [^\r\n]* (not .*$) is load-bearing: with re.DOTALL a greedy
+# .*$ would swallow the rest of bootstrap.ps1 - including the scaffold's
+# Assert-GitIdentity call - into the captured block.
+PS1_PLATFORM_BLOCK_RE = re.compile(
+    r"^\$Parts = @\(\$RawPlatforms\.Split.*?^\$CiMatrix = [^\r\n]*",
+    re.DOTALL | re.MULTILINE,
+)
+
+
+def test_platform_flag_dedupes_ci_matrix_in_both_bootstrappers() -> None:
+    """``--platforms windows,windows`` must yield the deduplicated [windows-latest].
+
+    Duplicate platform tokens must not leak into the generated CI matrix
+    (``[windows-latest, windows-latest]``): the runner append has to stay
+    inside the seen-label guard in both entrypoints. bootstrap.py is driven
+    through ``_resolve_platforms`` itself; bootstrap.ps1 by executing its own
+    verbatim resolution block in a real PowerShell process.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bootstrap_platforms_probe", BOOTSTRAP_PY)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    py_targets, py_label, py_matrix = module._resolve_platforms("windows,windows")
+    assert py_targets == ["Windows"], py_targets
+    assert py_label == "Windows", py_label
+    assert py_matrix == "[windows-latest]", py_matrix
+
+    ps1_text = BOOTSTRAP_PS1.read_text(encoding="utf-8")
+    match = PS1_PLATFORM_BLOCK_RE.search(ps1_text)
+    assert match is not None, "bootstrap.ps1 no longer contains the platform-resolution block"
+    block = match.group(0)
+    assert "if (-not $TargetLabels.Contains($labelName)) {" in block, (
+        "bootstrap.ps1's platform dedup guard moved or changed shape; update "
+        "PS1_PLATFORM_BLOCK_RE and this guard together"
+    )
+    driver = (
+        'function Fail-Usage { param($Message) throw "usage: $Message" }\n'
+        '$RawPlatforms = "windows,windows"\n' + block + "\n"
+        '[Console]::Out.WriteLine("LABELS=" + $PlatformLabel)\n'
+        '[Console]::Out.WriteLine("CI=" + $CiMatrix)\n'
+    )
+    stdout = _run_powershell_prefix(driver)
+    assert "LABELS=Windows" in stdout, stdout
+    # The closing bracket matters: a regressed duplicate would print
+    # "CI=[windows-latest, windows-latest]" and must not pass this check.
+    assert "CI=[windows-latest]" in stdout, (
+        "bootstrap.ps1 emitted a non-deduplicated CI matrix:\n" + stdout
+    )
+
+
+# ---------------------------------------------------------------------------
 # Workspace auto-discovery regression guards (uv-spark root pyproject.toml)
 # ---------------------------------------------------------------------------
 

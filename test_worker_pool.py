@@ -50,6 +50,11 @@ def test_compute_backoff_modes() -> None:
         val_eq = compute_backoff(1, base_delay=2.0, max_delay=10.0, jitter="equal", rng=rng)
         assert 2.0 <= val_eq <= 4.0
 
+    # Typo'lu jitter modu sessizce "full"'a düşmek yerine ValueError ile
+    # hemen hata vermelidir (fail fast).
+    with pytest.raises(ValueError, match="jitter must be 'full', 'equal', or 'none'"):
+        compute_backoff(1, base_delay=1.0, max_delay=10.0, jitter="ful")
+
 
 def test_token_bucket_fifo_and_timeout() -> None:
     async def _run() -> None:
@@ -165,8 +170,13 @@ def test_lease_id_fencing_and_reaper_recovery(tmp_path: Path) -> None:
         @pool.handler("slow_once")
         async def slow_once(payload: Any, ctx: TaskContext) -> str:
             started.set()
-            await gate.wait()
-            return "stale_zombie_result"
+            if ctx.attempt == 1:
+                await gate.wait()
+                return "stale_zombie_result"
+            # Taze deneme ayırt edilebilir farklı bir değer döndürmeli: aksi
+            # halde aşağıdaki assert, zombinin yazdığı ile taze denemenin
+            # yazdığı sonucu ayırt edemez ve fencing kanıtlanmış olmaz.
+            return "fresh_attempt_2_result"
 
         async with pool:
             tid = await pool.enqueue("slow_once", {"a": 1})
@@ -193,7 +203,11 @@ def test_lease_id_fencing_and_reaper_recovery(tmp_path: Path) -> None:
             rec_final = await pool.get_task(tid)
             assert rec_final is not None
             assert rec_final.status == TaskStatus.SUCCEEDED
-            assert rec_final.result == "stale_zombie_result"
+            # Sonuç TAZE denemenin değeri olmalı: zombinin stale lease_id ile
+            # geç yaptığı yazım bu değeri ezememiş olmalıdır.
+            assert rec_final.result == "fresh_attempt_2_result", (
+                f"stale zombie overwrote the fresh attempt's result: {rec_final.result!r}"
+            )
 
     asyncio.run(_run())
 

@@ -427,6 +427,8 @@ def compute_backoff(
     rng: random.Random | None = None,
 ) -> float:
     """Overflow-safe exponential backoff with full, equal, or no jitter."""
+    if jitter not in ("full", "equal", "none"):
+        raise ValueError(f"jitter must be 'full', 'equal', or 'none', got {jitter!r}")
     _validate_int(attempt, "attempt", minimum=0)
     base = _validate_non_negative_number(base_delay, "base_delay")
     cap = _validate_positive_number(max_delay, "max_delay")
