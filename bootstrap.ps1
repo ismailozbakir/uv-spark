@@ -195,15 +195,39 @@ function Update-PyProjectConfig {
     return $Text
 }
 
+# Delete a process environment variable on EVERY PowerShell host.
+#
+# The two deletion idioms are NOT equivalent, and which one works depends on the
+# host - which is exactly how the "UV_NO_WORKSPACE stays defined but empty"
+# regression survived a green run:
+#   * [Environment]::SetEnvironmentVariable($name, $null, "Process") removes the
+#     variable on Windows PowerShell 5.1 (.NET Framework), but on PowerShell 7+
+#     (.NET Core and newer) it only BLANKS the value: the variable stays DEFINED
+#     with "" and GetEnvironmentVariable() returns "" instead of $null.
+#   * Remove-Item Env:<name> removes it on both hosts.
+#
+# So the .NET call has to run FIRST (it is the one that can leave the residue)
+# and the provider call SECOND (it is the one that genuinely removes on both).
+# Reversing them re-creates an empty entry on pwsh 7: the .NET call would then
+# run against a variable that has already been removed and re-add it as "".
+# Measured on both hosts: .NET-null-then-Remove-Item -> $null everywhere;
+# Remove-Item-then-.NET-null -> "" on pwsh 7, $null on 5.1.
+function Remove-ProcessEnvironmentVariable {
+    param([Parameter(Mandatory)][string]$Name)
+    [Environment]::SetEnvironmentVariable($Name, $null, "Process")
+    Remove-Item -LiteralPath ("Env:" + $Name) -ErrorAction SilentlyContinue
+}
+
 # Mirror of bootstrap.py _run(): stream output, strip VIRTUAL_ENV, force
 # UV_NO_WORKSPACE=1, fail loudly.
 function Invoke-BootstrapTool {
     param([string[]]$ToolArgs, [string]$WorkingDirectory)
     $savedVirtualEnv = [Environment]::GetEnvironmentVariable("VIRTUAL_ENV", "Process")
     $hadVirtualEnv = $null -ne $savedVirtualEnv
-    if ($hadVirtualEnv) {
-        [Environment]::SetEnvironmentVariable("VIRTUAL_ENV", $null, "Process")
-    }
+    # Unconditional: bootstrap.py _run() drops the VIRTUAL_ENV key from the child
+    # env outright, so blanking it here would only trade one misleading variable
+    # for another on pwsh 7 (where a blanked VIRTUAL_ENV is still "set").
+    Remove-ProcessEnvironmentVariable -Name "VIRTUAL_ENV"
     # Strict workspace isolation (mirrors bootstrap.py _run()): uv auto-discovers
     # workspace roots by walking up from the working directory, so without this a
     # scaffold run inside uv-spark itself (root pyproject.toml) would register
@@ -232,20 +256,16 @@ function Invoke-BootstrapTool {
             [Environment]::SetEnvironmentVariable("VIRTUAL_ENV", $savedVirtualEnv, "Process")
         }
         # Restore the ambient value verbatim, or DELETE it when there was none.
-        # Blanking the variable instead of removing it would leave it defined
-        # but empty: callers would then read "" where they expect $null, which
-        # is a different environment state (an empty string is not an unset
-        # variable for uv, for a shell, or for GetEnvironmentVariable).
-        # IsNullOrEmpty - not a $null test - is what makes that impossible: a
-        # host that hands us an empty UV_NO_WORKSPACE is treated exactly like an
-        # absent one. Both removal mechanisms run because they are not
-        # interchangeable across hosts (Windows PowerShell 5.1 vs. pwsh): the
-        # Env: drive provider and the .NET process environment are cleared
-        # independently, so neither one alone can be trusted to leave the
-        # variable genuinely undefined.
+        # Blanking is not deleting: a blanked variable is still DEFINED, so
+        # callers would read "" where they expect $null - a different environment
+        # state for uv, for a shell and for GetEnvironmentVariable alike. On
+        # pwsh 7+ that distinction is not hypothetical, it is what
+        # SetEnvironmentVariable($null) alone leaves behind (see the helper).
+        # IsNullOrEmpty - not a $null test - is what makes the two cases
+        # indistinguishable: a host that hands us an empty UV_NO_WORKSPACE is
+        # treated exactly like an absent one.
         if ([string]::IsNullOrEmpty($prevNoWorkspace)) {
-            Remove-Item Env:UV_NO_WORKSPACE -ErrorAction SilentlyContinue
-            [Environment]::SetEnvironmentVariable("UV_NO_WORKSPACE", $null, "Process")
+            Remove-ProcessEnvironmentVariable -Name "UV_NO_WORKSPACE"
         } else {
             [Environment]::SetEnvironmentVariable("UV_NO_WORKSPACE", $prevNoWorkspace, "Process")
         }

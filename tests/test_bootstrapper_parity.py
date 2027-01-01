@@ -270,7 +270,14 @@ def test_bootstrapper_template_parity_every_stack() -> None:
 
 
 def _run_powershell_prefix(driver_code: str, env_extra: dict[str, str] | None = None) -> str:
-    """Run side-effect-free bootstrap.ps1 prefix + driver, return stdout."""
+    """Run side-effect-free bootstrap.ps1 prefix + driver, return stdout.
+
+    ``env_extra`` is merged over ``os.environ``, so a key mapped to "" really is
+    forwarded to the child as an empty entry - and the two PowerShell hosts do
+    not agree on what that means: pwsh 7+ reports it as a DEFINED variable with
+    a blank value, Windows PowerShell 5.1 drops it and reports it as unset. A
+    driver must never assume "" and "absent" are interchangeable across hosts.
+    """
     powershell = _find_powershell()
     ps1_text = BOOTSTRAP_PS1.read_text(encoding="utf-8")
     prefix = ps1_text[: ps1_text.index(CLI_MARKER)]
@@ -394,15 +401,29 @@ def test_uv_init_workspace_flags_parity_between_entrypoints() -> None:
 # environment holds afterwards. The child command must not contain double
 # quotes: PowerShell 5.1 native argument passing strips embedded quotes, so the
 # child writes the value it inherits to a marker file instead of echoing a
-# string literal. The parent maps $null to "<unset>", so a variable left behind
-# as an empty value ("AFTER=") can never be mistaken for one that was genuinely
-# removed - the distinction this guard exists to protect.
+# string literal.
+#
+# The parent maps each distinct end state to its own token, because collapsing
+# them is precisely what let the "AFTER=" regression through: UNSET is $null,
+# while a variable that was merely BLANKED is still DEFINED with "". On
+# PowerShell 7+ those are easy to produce by accident -
+# [Environment]::SetEnvironmentVariable($name, $null, "Process") deletes on
+# Windows PowerShell 5.1 but only blanks on .NET Core+, so the Windows/macOS
+# runners (which pick pwsh) keep an empty UV_NO_WORKSPACE alive while a local
+# 5.1 run deletes it and looks green. <empty-entry> therefore means "the
+# helper did not really delete it", which is why this probe keeps reporting the
+# two states separately instead of folding "" into "<unset>".
 _PS1_ENV_PROBE = r"""
 Invoke-BootstrapTool -ToolArgs @($env:PARITY_PSEXAE, '-NoProfile', '-Command', '[System.IO.File]::WriteAllText($env:PARITY_MARKER, $env:UV_NO_WORKSPACE)') -WorkingDirectory $env:PARITY_WORKDIR
 $after = [Environment]::GetEnvironmentVariable("UV_NO_WORKSPACE", "Process")
 if ($null -eq $after) { $after = "<unset>" }
+elseif ([string]::IsNullOrEmpty($after)) { $after = "<empty-entry>" }
 [Console]::Out.WriteLine("AFTER=" + $after)
 """
+
+# End states the probe reports; <empty-entry> is defined-but-blank, NOT unset.
+UNSET = "<unset>"
+EMPTY_ENTRY = "<empty-entry>"
 
 # Ambient value for the restore half of the guard: deliberately not "1", so a
 # helper that merely re-injects the constant cannot pass for one that restores
@@ -424,7 +445,11 @@ def _ps1_uv_no_workspace_probe(
     """
     driver = ""
     if clear_ambient:
-        # Start from a clean slate so an ambient value cannot mask a missing injection.
+        # Clean slate, so an ambient value cannot mask a missing injection. The
+        # provider is the right tool here and the .NET call is not: only
+        # Remove-Item Env:<name> deletes on pwsh 7+ AND on Windows PowerShell
+        # 5.1, while SetEnvironmentVariable($null) alone leaves a blank entry on
+        # pwsh 7+ (see Remove-ProcessEnvironmentVariable in bootstrap.ps1).
         driver = "Remove-Item Env:UV_NO_WORKSPACE -ErrorAction SilentlyContinue\n"
     stdout = _run_powershell_prefix(
         driver + _PS1_ENV_PROBE,
@@ -445,16 +470,21 @@ def test_uv_no_workspace_environment_parity_between_entrypoints(tmp_path: Path) 
 
     bootstrap.py does it in ``_run`` (fresh env per call), bootstrap.ps1 in
     ``Invoke-BootstrapTool`` (process env, saved and restored). Both are driven
-    for real, and the ps1 side is driven twice because the two halves of
-    save/restore fail differently:
+    for real, and the ps1 side is driven three times because the end states of
+    save/restore fail differently, and differently again per PowerShell host:
 
-    * no ambient value -> the child sees 1 and the variable must be DELETED
-      again (``AFTER=<unset>``). Blanking it instead (``AFTER=``) leaves a
-      defined-but-empty UV_NO_WORKSPACE behind, and an empty value is not an
-      unset one for uv, for a shell or for GetEnvironmentVariable.
+    * no ambient value -> the child sees 1 and the variable must be genuinely
+      DELETED again (``AFTER=<unset>``). Blanking it instead
+      (``AFTER=<empty-entry>``) leaves a defined-but-empty UV_NO_WORKSPACE
+      behind, and an empty value is not an unset one for uv, for a shell or for
+      GetEnvironmentVariable. This is the host-dependent half: pwsh 7+ blanks,
+      Windows PowerShell 5.1 deletes.
     * ambient value -> the child still sees 1 and the ambient value must come
       back verbatim (``AFTER=custom_val``), so the isolation is not bought by
       clobbering the caller's own environment.
+    * ambient EMPTY value -> treated exactly like the absent case and deleted
+      (``AFTER=<unset>``), never kept as a blank entry. Host-dependent too: only
+      pwsh 7+ can even surface an empty ambient value.
     """
     # --- bootstrap.py side --------------------------------------------------
     import importlib.util
@@ -486,8 +516,12 @@ def test_uv_no_workspace_environment_parity_between_entrypoints(tmp_path: Path) 
         "Invoke-BootstrapTool children do not see UV_NO_WORKSPACE=1:\n"
         f"marker={child_value}\nstdout:\n{stdout}"
     )
-    assert "AFTER=<unset>" in stdout, (
-        "Invoke-BootstrapTool did not restore the ambient UV_NO_WORKSPACE:\n" + stdout
+    assert f"AFTER={UNSET}" in stdout, (
+        "Invoke-BootstrapTool did not leave UV_NO_WORKSPACE genuinely unset. "
+        f"AFTER={EMPTY_ENTRY} means it is still DEFINED but blank, which on "
+        "PowerShell 7+ is what SetEnvironmentVariable(name, null, Process) leaves "
+        "behind on its own: the provider deletion has to run AFTER the .NET call "
+        "(see Remove-ProcessEnvironmentVariable in bootstrap.ps1).\n" + stdout
     )
 
     # --- bootstrap.ps1 side, ambient value: restored verbatim -----------------
@@ -504,6 +538,25 @@ def test_uv_no_workspace_environment_parity_between_entrypoints(tmp_path: Path) 
     assert f"AFTER={AMBIENT_NO_WORKSPACE}" in stdout, (
         "Invoke-BootstrapTool clobbered the ambient UV_NO_WORKSPACE instead of "
         "restoring it:\n" + stdout
+    )
+
+    # --- bootstrap.ps1 side, ambient EMPTY value: deleted, not kept blank -----
+    # Only pwsh 7+ can surface an empty ambient entry (5.1 drops it), so on 5.1
+    # this degenerates into the no-ambient case above - which is fine, the point
+    # is that neither host may leave the variable defined.
+    child_value, stdout = _ps1_uv_no_workspace_probe(
+        tmp_path,
+        "ps_child_env_blank.txt",
+        clear_ambient=False,
+        env_extra={"UV_NO_WORKSPACE": ""},
+    )
+    assert child_value == "1", (
+        "Invoke-BootstrapTool stopped injecting UV_NO_WORKSPACE=1 over an empty "
+        f"ambient value:\nmarker={child_value}\nstdout:\n{stdout}"
+    )
+    assert f"AFTER={UNSET}" in stdout, (
+        "Invoke-BootstrapTool kept an empty UV_NO_WORKSPACE defined instead of "
+        f"treating a blank ambient value as absent (look for AFTER={EMPTY_ENTRY}):\n" + stdout
     )
 
 
