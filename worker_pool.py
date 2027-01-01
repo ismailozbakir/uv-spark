@@ -446,17 +446,21 @@ def compute_backoff(
         raw = min(cap, base)
     else:
         exp = attempt
-        # base * mult**exp >= cap  <=>  exp * ln(mult) >= ln(cap / base)
-        if exp * math.log(mult) >= math.log(cap / base):
+        # base * mult**exp >= cap  <=>  exp * ln(mult) >= ln(cap) - ln(base).
+        # The difference form matters: cap / base overflows to inf for a
+        # subnormal base_delay (e.g. 5e-324) against a huge cap, and an inf
+        # bound silently degrades every such case to the product path even
+        # though the comparison is perfectly finite in ln(cap) - ln(base).
+        if exp * math.log(mult) >= math.log(cap) - math.log(base):
             raw = cap
         else:
             try:
                 raw = min(cap, base * (mult**exp))
             except OverflowError:
-                # Belt-and-suspenders: ln(cap / base) itself overflows to inf
-                # for a denormal-tiny base against a huge cap, which sends the
-                # log bound to the product path even when mult ** exp cannot
-                # be represented; cap is the safe, bounded answer there.
+                # Belt-and-suspenders: even with a finite bound, mult ** exp
+                # alone can be unrepresentable while base * (mult ** exp)
+                # would fit (subnormal base, huge multiplier); cap is the
+                # safe, bounded answer there.
                 raw = cap
     if jitter == "none":
         return raw

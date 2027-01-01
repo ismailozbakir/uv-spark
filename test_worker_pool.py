@@ -84,6 +84,17 @@ def test_compute_backoff_modes() -> None:
         compute_backoff(2, base_delay=1e-300, max_delay=1e308, multiplier=1e200, jitter="none")
         == 1e308
     )
+    # Subnormal base_delay (5e-324) against a huge cap: cap / base itself
+    # overflows to inf, so the bound must use ln(cap) - ln(base). Case 1 hits
+    # the OverflowError belt (mult ** exp unrepresentable while the true
+    # product would fit); case 2 computes the exact subnormal-scale product.
+    assert (
+        compute_backoff(2, base_delay=5e-324, max_delay=1e308, multiplier=1e308, jitter="none")
+        == 1e308
+    )
+    assert compute_backoff(
+        2, base_delay=5e-324, max_delay=1e308, multiplier=1e150, jitter="none"
+    ) == pytest.approx(5e-324 * (1e150**2))
 
     # Randomized extreme-input invariant across all jitter modes: the result
     # always stays inside [0.0, max_delay] and never raises OverflowError.
