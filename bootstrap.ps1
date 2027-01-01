@@ -300,7 +300,7 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
-projects/
+/projects/
 build/
 dist/
 *.spec
@@ -5250,7 +5250,21 @@ if (-not (Test-Path -LiteralPath (Join-Path $ProjectDir "uv.lock") -PathType Lea
     throw "uv.lock was not generated!"
 }
 
-Invoke-BootstrapTool -ToolArgs @("git", "add", ".") -WorkingDirectory $ProjectDir
+# Stage inside the project's own repository. `uv init --vcs git` skips VCS
+# initialization when the target already lives inside a git worktree (exactly
+# the case when scaffolding into ./projects/<name> of a git-initialized
+# uv-spark), so without this the `git add` below would resolve to the ancestor
+# repository, where an unanchored `projects/` ignore rule makes it exit 1 with
+# "The following paths are ignored by one of your .gitignore files". Initializing
+# the nested repository here is what makes staging immune to that ancestor rule
+# (and to the uv-spark root `.gitignore` even before it is anchored).
+if (-not (Test-Path -LiteralPath (Join-Path $ProjectDir ".git"))) {
+    Invoke-BootstrapTool -ToolArgs @("git", "init") -WorkingDirectory $ProjectDir
+}
+# `-c core.excludesFile=` disables any user-global exclude file for this one
+# command, so a global `projects/` (or `*`) entry cannot break the bootstrap
+# commit either; `-A` stages adds, edits and deletions in one pass.
+Invoke-BootstrapTool -ToolArgs @("git", "-c", "core.excludesFile=", "add", "-A", "--", ".") -WorkingDirectory $ProjectDir
 Invoke-BootstrapTool -ToolArgs @("git", "commit", "-m", "chore: bootstrap project structure ($PlatformLabel, ui=$UiNormalized) with uv and guardrails") -WorkingDirectory $ProjectDir
 } catch {
     # H-2/L-3 rollback: only remove a directory this run actually created.

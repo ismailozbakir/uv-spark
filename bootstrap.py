@@ -2239,7 +2239,7 @@ def _build_templates(
 
     files[".gitignore"] = (
         ".env\n.venv/\n__pycache__/\n*.py[cod]\n.pytest_cache/\n.ruff_cache/\n"
-        "*.db\n*.db-wal\n*.db-shm\nprojects/\n"
+        "*.db\n*.db-wal\n*.db-shm\n/projects/\n"
         "build/\ndist/\n*.spec\n"
         "models/\ntools/\nruns/\n.cache/\nROADMAP.md\nPATCHES.md\n"
     )
@@ -3276,7 +3276,22 @@ def _scaffold_project(
     if not (project_dir / "uv.lock").is_file():
         raise RuntimeError("uv.lock was not generated!")
 
-    _run(["git", "add", "."], cwd=project_dir)
+    # Stage inside the project's own repository. ``uv init --vcs git`` skips
+    # VCS initialization when the target already lives inside a git worktree
+    # (exactly the case when scaffolding into ./projects/<name> of a
+    # git-initialized uv-spark), so without this the ``git add`` below would
+    # resolve to the ancestor repository, where an unanchored ``projects/``
+    # ignore rule makes it exit 1 with "The following paths are ignored by one
+    # of your .gitignore files". Initializing the nested repository here is
+    # what makes staging immune to that ancestor rule (and to the uv-spark
+    # root ``.gitignore`` even before it is anchored).
+    if not (project_dir / ".git").exists():
+        _run(["git", "init"], cwd=project_dir)
+    # ``-c core.excludesFile=`` disables any user-global exclude file for this
+    # one command, so a global ``projects/`` (or ``*``) entry cannot break the
+    # bootstrap commit either; ``-A`` stages adds, edits and deletions in one
+    # pass.
+    _run(["git", "-c", "core.excludesFile=", "add", "-A", "--", "."], cwd=project_dir)
     _run(
         [
             "git",
