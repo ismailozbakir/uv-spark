@@ -390,13 +390,71 @@ def test_uv_init_workspace_flags_parity_between_entrypoints() -> None:
     assert flags == ["--no-package", "--no-workspace", "--vcs", "git"], flags
 
 
+# Drives Invoke-BootstrapTool once and reports what the parent's process
+# environment holds afterwards. The child command must not contain double
+# quotes: PowerShell 5.1 native argument passing strips embedded quotes, so the
+# child writes the value it inherits to a marker file instead of echoing a
+# string literal. The parent maps $null to "<unset>", so a variable left behind
+# as an empty value ("AFTER=") can never be mistaken for one that was genuinely
+# removed - the distinction this guard exists to protect.
+_PS1_ENV_PROBE = r"""
+Invoke-BootstrapTool -ToolArgs @($env:PARITY_PSEXAE, '-NoProfile', '-Command', '[System.IO.File]::WriteAllText($env:PARITY_MARKER, $env:UV_NO_WORKSPACE)') -WorkingDirectory $env:PARITY_WORKDIR
+$after = [Environment]::GetEnvironmentVariable("UV_NO_WORKSPACE", "Process")
+if ($null -eq $after) { $after = "<unset>" }
+[Console]::Out.WriteLine("AFTER=" + $after)
+"""
+
+# Ambient value for the restore half of the guard: deliberately not "1", so a
+# helper that merely re-injects the constant cannot pass for one that restores
+# whatever the caller had.
+AMBIENT_NO_WORKSPACE = "custom_val"
+
+
+def _ps1_uv_no_workspace_probe(
+    tmp_path: Path,
+    marker_name: str,
+    clear_ambient: bool,
+    env_extra: dict[str, str] | None = None,
+) -> tuple[str, str]:
+    """Run the ps1 probe once; return (value the child saw, parent stdout).
+
+    ``clear_ambient`` deletes any inherited UV_NO_WORKSPACE before the call so a
+    stray value cannot mask a missing injection; leave it off to hand the helper
+    a known ambient value through ``env_extra``.
+    """
+    driver = ""
+    if clear_ambient:
+        # Start from a clean slate so an ambient value cannot mask a missing injection.
+        driver = "Remove-Item Env:UV_NO_WORKSPACE -ErrorAction SilentlyContinue\n"
+    stdout = _run_powershell_prefix(
+        driver + _PS1_ENV_PROBE,
+        {
+            "PARITY_PSEXAE": _find_powershell(),
+            "PARITY_WORKDIR": str(tmp_path),
+            "PARITY_MARKER": str(tmp_path / marker_name),
+            **(env_extra or {}),
+        },
+    )
+    marker = tmp_path / marker_name
+    child_value = marker.read_text(encoding="utf-8") if marker.is_file() else "<missing>"
+    return child_value, stdout
+
+
 def test_uv_no_workspace_environment_parity_between_entrypoints(tmp_path: Path) -> None:
     """Both subprocess helpers must export UV_NO_WORKSPACE=1 to their children.
 
     bootstrap.py does it in ``_run`` (fresh env per call), bootstrap.ps1 in
-    ``Invoke-BootstrapTool`` (process env, saved and restored). This drives
-    both for real: a child process must see UV_NO_WORKSPACE=1, and the ps1
-    helper must restore the ambient value afterwards.
+    ``Invoke-BootstrapTool`` (process env, saved and restored). Both are driven
+    for real, and the ps1 side is driven twice because the two halves of
+    save/restore fail differently:
+
+    * no ambient value -> the child sees 1 and the variable must be DELETED
+      again (``AFTER=<unset>``). Blanking it instead (``AFTER=``) leaves a
+      defined-but-empty UV_NO_WORKSPACE behind, and an empty value is not an
+      unset one for uv, for a shell or for GetEnvironmentVariable.
+    * ambient value -> the child still sees 1 and the ambient value must come
+      back verbatim (``AFTER=custom_val``), so the isolation is not bought by
+      clobbering the caller's own environment.
     """
     # --- bootstrap.py side --------------------------------------------------
     import importlib.util
@@ -420,35 +478,32 @@ def test_uv_no_workspace_environment_parity_between_entrypoints(tmp_path: Path) 
         "bootstrap.py _run() no longer exports UV_NO_WORKSPACE=1 to uv children"
     )
 
-    # --- bootstrap.ps1 side ---------------------------------------------------
-    # The child command must not contain double quotes: PowerShell 5.1 native
-    # argument passing strips embedded quotes, so the child writes the value it
-    # sees to a marker file instead of echoing a string literal.
-    powershell = _find_powershell()
-    ps_marker = tmp_path / "ps_child_env.txt"
-    driver = r"""
-# Start from a clean slate so an ambient value cannot mask a missing injection.
-Remove-Item Env:UV_NO_WORKSPACE -ErrorAction SilentlyContinue
-Invoke-BootstrapTool -ToolArgs @($env:PARITY_PSEXAE, '-NoProfile', '-Command', '[System.IO.File]::WriteAllText($env:PARITY_MARKER, $env:UV_NO_WORKSPACE)') -WorkingDirectory $env:PARITY_WORKDIR
-$after = [Environment]::GetEnvironmentVariable("UV_NO_WORKSPACE", "Process")
-if ($null -eq $after) { $after = "<unset>" }
-[Console]::Out.WriteLine("AFTER=" + $after)
-"""
-    stdout = _run_powershell_prefix(
-        driver,
-        {
-            "PARITY_PSEXAE": powershell,
-            "PARITY_WORKDIR": str(tmp_path),
-            "PARITY_MARKER": str(ps_marker),
-        },
+    # --- bootstrap.ps1 side, no ambient value: deleted, never blanked ---------
+    child_value, stdout = _ps1_uv_no_workspace_probe(
+        tmp_path, "ps_child_env.txt", clear_ambient=True
     )
-    assert ps_marker.is_file() and ps_marker.read_text(encoding="utf-8") == "1", (
+    assert child_value == "1", (
         "Invoke-BootstrapTool children do not see UV_NO_WORKSPACE=1:\n"
-        f"marker={ps_marker.read_text(encoding='utf-8') if ps_marker.is_file() else '<missing>'}\n"
-        f"stdout:\n{stdout}"
+        f"marker={child_value}\nstdout:\n{stdout}"
     )
     assert "AFTER=<unset>" in stdout, (
         "Invoke-BootstrapTool did not restore the ambient UV_NO_WORKSPACE:\n" + stdout
+    )
+
+    # --- bootstrap.ps1 side, ambient value: restored verbatim -----------------
+    child_value, stdout = _ps1_uv_no_workspace_probe(
+        tmp_path,
+        "ps_child_env_ambient.txt",
+        clear_ambient=False,
+        env_extra={"UV_NO_WORKSPACE": AMBIENT_NO_WORKSPACE},
+    )
+    assert child_value == "1", (
+        "Invoke-BootstrapTool stopped injecting UV_NO_WORKSPACE=1 over an ambient "
+        f"value:\nmarker={child_value}\nstdout:\n{stdout}"
+    )
+    assert f"AFTER={AMBIENT_NO_WORKSPACE}" in stdout, (
+        "Invoke-BootstrapTool clobbered the ambient UV_NO_WORKSPACE instead of "
+        "restoring it:\n" + stdout
     )
 
 

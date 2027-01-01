@@ -208,9 +208,9 @@ function Invoke-BootstrapTool {
     # workspace roots by walking up from the working directory, so without this a
     # scaffold run inside uv-spark itself (root pyproject.toml) would register
     # every new project as a workspace member and create .venv/uv.lock in the
-    # PARENT repo instead of inside the project. Saved value restored below.
-    $savedNoWorkspace = [Environment]::GetEnvironmentVariable("UV_NO_WORKSPACE", "Process")
-    $hadNoWorkspace = $null -ne $savedNoWorkspace
+    # PARENT repo instead of inside the project. The ambient value is captured
+    # here and restored - or deleted - by the finally block below.
+    $prevNoWorkspace = [Environment]::GetEnvironmentVariable("UV_NO_WORKSPACE", "Process")
     [Environment]::SetEnvironmentVariable("UV_NO_WORKSPACE", "1", "Process")
     $exitCode = 1
     try {
@@ -231,10 +231,23 @@ function Invoke-BootstrapTool {
         if ($hadVirtualEnv) {
             [Environment]::SetEnvironmentVariable("VIRTUAL_ENV", $savedVirtualEnv, "Process")
         }
-        if ($hadNoWorkspace) {
-            [Environment]::SetEnvironmentVariable("UV_NO_WORKSPACE", $savedNoWorkspace, "Process")
-        } else {
+        # Restore the ambient value verbatim, or DELETE it when there was none.
+        # Blanking the variable instead of removing it would leave it defined
+        # but empty: callers would then read "" where they expect $null, which
+        # is a different environment state (an empty string is not an unset
+        # variable for uv, for a shell, or for GetEnvironmentVariable).
+        # IsNullOrEmpty - not a $null test - is what makes that impossible: a
+        # host that hands us an empty UV_NO_WORKSPACE is treated exactly like an
+        # absent one. Both removal mechanisms run because they are not
+        # interchangeable across hosts (Windows PowerShell 5.1 vs. pwsh): the
+        # Env: drive provider and the .NET process environment are cleared
+        # independently, so neither one alone can be trusted to leave the
+        # variable genuinely undefined.
+        if ([string]::IsNullOrEmpty($prevNoWorkspace)) {
+            Remove-Item Env:UV_NO_WORKSPACE -ErrorAction SilentlyContinue
             [Environment]::SetEnvironmentVariable("UV_NO_WORKSPACE", $null, "Process")
+        } else {
+            [Environment]::SetEnvironmentVariable("UV_NO_WORKSPACE", $prevNoWorkspace, "Process")
         }
     }
     if ($exitCode -ne 0) {
