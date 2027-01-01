@@ -155,59 +155,140 @@ def test_retry_backoff_and_dead_letter_requeue(tmp_path: Path) -> None:
 
 
 def test_lease_id_fencing_and_reaper_recovery(tmp_path: Path) -> None:
+    """A true 2-worker race: reclaim + fresh lease against a lingering zombie.
+
+    Worker 1 claims attempt 1, signals ``attempt1_started`` and freezes on
+    ``gate1`` inside the handler. The test expires its lease in SQLite and runs
+    the reaper's ``_reclaim_sync``, which requeues the row; worker 2 then claims
+    attempt 2 under a new lease_id, signals ``attempt2_started`` and parks on
+    ``gate2``, so the new lease is held in RUNNING state deliberately. Only
+    WHILE worker 2 actively owns that lease does the test release ``gate1``:
+    worker 1 wakes, returns its result and its completion write hits the
+    ``lease_id`` fence in ``_complete_sync`` (rowcount 0 -> ``False``). The
+    ``complete_calls`` recorder OBSERVES that fenced attempt rather than
+    assuming it - the verdict is silent (no counter, no DB change). ``gate2``
+    then lets worker 2 finish, and the final row must carry worker 2's result.
+    """
+
     async def _run() -> None:
         db = tmp_path / "lease.db"
-        started = asyncio.Event()
-        gate = asyncio.Event()
+        attempt1_started = asyncio.Event()
+        attempt2_started = asyncio.Event()
+        gate1 = asyncio.Event()
+        gate2 = asyncio.Event()
 
         pool = AsyncWorkerPool(
             db_path=db,
-            num_workers=1,
+            num_workers=2,
             poll_interval=0.02,
             lease_timeout=30.0,
         )
 
         @pool.handler("slow_once")
         async def slow_once(payload: Any, ctx: TaskContext) -> str:
-            started.set()
             if ctx.attempt == 1:
-                await gate.wait()
+                # Worker 1: announce the claim, then freeze mid-handler.
+                attempt1_started.set()
+                await gate1.wait()
                 return "stale_zombie_result"
-            # Taze deneme ayırt edilebilir farklı bir değer döndürmeli: aksi
-            # halde aşağıdaki assert, zombinin yazdığı ile taze denemenin
-            # yazdığı sonucu ayırt edemez ve fencing kanıtlanmış olmaz.
+            # Worker 2 (attempt 2): announce the new claim, then hold the NEW
+            # lease until the test releases gate2, so worker 1's wake-up below
+            # happens while worker 2 still owns the row. The result differs
+            # from attempt 1 so the final assert can tell the two writers apart.
+            attempt2_started.set()
+            await gate2.wait()
             return "fresh_attempt_2_result"
 
+        # Record every completion attempt and its fenced verdict.
+        complete_calls: list[dict[str, Any]] = []
+        original_complete = pool._complete_sync
+
+        def _recording_complete(task_id: int, lease_id: str, result_json: str) -> bool:
+            ok = original_complete(task_id, lease_id, result_json)
+            complete_calls.append(
+                {"task_id": task_id, "lease_id": lease_id, "result": result_json, "ok": ok}
+            )
+            return ok
+
+        pool._complete_sync = _recording_complete
+
         async with pool:
-            tid = await pool.enqueue("slow_once", {"a": 1})
-            await asyncio.wait_for(started.wait(), timeout=2.0)
+            try:
+                tid = await pool.enqueue("slow_once", {"a": 1})
+                await asyncio.wait_for(attempt1_started.wait(), timeout=2.0)
 
-            # Başka bir worker kirayı devralmış gibi lease_id'yi değiştir
-            rec_running = await pool.get_task(tid)
-            assert rec_running is not None and rec_running.lease_id is not None
-            assert (
-                await asyncio.to_thread(pool._complete_sync, tid, "wrong-lease-id", '"hijacked"')
-                is False
-            )
+                # Attempt 1 runs under worker 1's lease; a completion write under
+                # a wrong lease_id must be refused even while it is valid.
+                rec_running = await pool.get_task(tid)
+                assert rec_running is not None and rec_running.lease_id is not None
+                old_lease_id = rec_running.lease_id
+                assert (
+                    await asyncio.to_thread(
+                        pool._complete_sync, tid, "wrong-lease-id", '"hijacked"'
+                    )
+                    is False
+                )
 
-            # Kirayı süresi dolmuş yap ve reaper'ın geri almasını doğrula
-            assert pool._conn is not None
-            with pool._thread_lock:
-                pool._conn.execute("UPDATE tasks SET lease_expires_at = 0.0 WHERE id = ?", (tid,))
-            reclaimed = await asyncio.to_thread(pool._reclaim_sync, time.time())
-            assert reclaimed == 1
+                # Expire the lease and let the reaper reclaim the row.
+                assert pool._conn is not None
+                with pool._thread_lock:
+                    pool._conn.execute(
+                        "UPDATE tasks SET lease_expires_at = 0.0 WHERE id = ?", (tid,)
+                    )
+                reclaimed = await asyncio.to_thread(pool._reclaim_sync, time.time())
+                assert reclaimed == 1
 
-            # Eski zombi worker uyansa bile yeni lease'i ezemez
-            gate.set()
-            await pool.wait_until_idle(timeout=2.0)
-            rec_final = await pool.get_task(tid)
-            assert rec_final is not None
-            assert rec_final.status == TaskStatus.SUCCEEDED
-            # Sonuç TAZE denemenin değeri olmalı: zombinin stale lease_id ile
-            # geç yaptığı yazım bu değeri ezememiş olmalıdır.
-            assert rec_final.result == "fresh_attempt_2_result", (
-                f"stale zombie overwrote the fresh attempt's result: {rec_final.result!r}"
-            )
+                # Worker 2's handler announces attempt 2 only AFTER its claim
+                # committed (new lease_id, attempts=2, RUNNING) - and it parks on
+                # gate2, so this state is stable when the test reads it once.
+                await asyncio.wait_for(attempt2_started.wait(), timeout=2.0)
+                rec2 = await pool.get_task(tid)
+                assert rec2 is not None
+                assert rec2.status == TaskStatus.RUNNING, rec2
+                assert rec2.lease_id is not None and rec2.lease_id != old_lease_id, rec2
+                assert rec2.attempts == 2, rec2
+                new_lease_id = rec2.lease_id
+
+                # Release the zombie WHILE worker 2 still holds the NEW lease and
+                # wait until its stale write attempt is OBSERVED (fenced, False).
+                gate1.set()
+                deadline = time.monotonic() + 2.0
+                while not any(c["lease_id"] == old_lease_id for c in complete_calls):
+                    assert time.monotonic() < deadline, (
+                        f"the zombie never attempted to complete: {complete_calls}"
+                    )
+                    await asyncio.sleep(0.005)
+                zombie = next(c for c in complete_calls if c["lease_id"] == old_lease_id)
+                assert zombie["result"] == '"stale_zombie_result"'
+                assert zombie["ok"] is False, "the zombie write was not fenced"
+
+                # Only now let worker 2 finish under the lease it holds.
+                gate2.set()
+                await pool.wait_until_idle(timeout=2.0)
+
+                rec_final = await pool.get_task(tid)
+                assert rec_final is not None
+                assert rec_final.status == TaskStatus.SUCCEEDED
+                assert rec_final.attempts == 2, "the task must have run exactly twice"
+                assert rec_final.lease_id is None, "completion must clear the lease"
+                # The stored result is worker 2's value: the zombie could not
+                # overwrite it even though it woke mid-hold and tried first.
+                assert rec_final.result == "fresh_attempt_2_result", (
+                    f"stale zombie overwrote the fresh attempt's result: {rec_final.result!r}"
+                )
+                fresh = [c for c in complete_calls if c["lease_id"] == new_lease_id]
+                assert len(fresh) == 1 and fresh[0]["ok"] is True, complete_calls
+                # Exactly one completion write landed (worker 2's); the zombie's
+                # fenced attempt incremented no counter.
+                final_stats = await pool.stats()
+                assert final_stats.processed_success == 1, final_stats
+            finally:
+                # A failed assertion must never leave a worker coroutine parked
+                # on a gate: pool exit drains with drain_timeout=None (a bare
+                # gather of the worker tasks), so a handler blocked on an unset
+                # Event would hang the whole run instead of failing it.
+                gate1.set()
+                gate2.set()
 
     asyncio.run(_run())
 
