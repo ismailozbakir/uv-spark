@@ -195,7 +195,8 @@ function Update-PyProjectConfig {
     return $Text
 }
 
-# Mirror of bootstrap.py _run(): stream output, strip VIRTUAL_ENV, fail loudly.
+# Mirror of bootstrap.py _run(): stream output, strip VIRTUAL_ENV, force
+# UV_NO_WORKSPACE=1, fail loudly.
 function Invoke-BootstrapTool {
     param([string[]]$ToolArgs, [string]$WorkingDirectory)
     $savedVirtualEnv = [Environment]::GetEnvironmentVariable("VIRTUAL_ENV", "Process")
@@ -203,6 +204,14 @@ function Invoke-BootstrapTool {
     if ($hadVirtualEnv) {
         [Environment]::SetEnvironmentVariable("VIRTUAL_ENV", $null, "Process")
     }
+    # Strict workspace isolation (mirrors bootstrap.py _run()): uv auto-discovers
+    # workspace roots by walking up from the working directory, so without this a
+    # scaffold run inside uv-spark itself (root pyproject.toml) would register
+    # every new project as a workspace member and create .venv/uv.lock in the
+    # PARENT repo instead of inside the project. Saved value restored below.
+    $savedNoWorkspace = [Environment]::GetEnvironmentVariable("UV_NO_WORKSPACE", "Process")
+    $hadNoWorkspace = $null -ne $savedNoWorkspace
+    [Environment]::SetEnvironmentVariable("UV_NO_WORKSPACE", "1", "Process")
     $exitCode = 1
     try {
         Push-Location -LiteralPath $WorkingDirectory
@@ -221,6 +230,11 @@ function Invoke-BootstrapTool {
     } finally {
         if ($hadVirtualEnv) {
             [Environment]::SetEnvironmentVariable("VIRTUAL_ENV", $savedVirtualEnv, "Process")
+        }
+        if ($hadNoWorkspace) {
+            [Environment]::SetEnvironmentVariable("UV_NO_WORKSPACE", $savedNoWorkspace, "Process")
+        } else {
+            [Environment]::SetEnvironmentVariable("UV_NO_WORKSPACE", $null, "Process")
         }
     }
     if ($exitCode -ne 0) {
@@ -5174,7 +5188,11 @@ if (-not (Test-Path -LiteralPath $BaseDir)) {
 # closing marker must sit at the start of a line (PowerShell 5.1 rejects an
 # indented terminator), and PowerShell blocks are brace-delimited anyway.
 try {
-Invoke-BootstrapTool -ToolArgs @("uv", "init", "--no-package", "--vcs", "git", $ProjectName) -WorkingDirectory $BaseDir
+# --no-workspace keeps the new project standalone even when -OutputDir sits inside
+# another uv workspace (uv-spark's own projects/ tree): without it uv registers the
+# directory as a workspace member and resolves .venv/uv.lock at the workspace root.
+# Invoke-BootstrapTool additionally exports UV_NO_WORKSPACE=1 for every uv call.
+Invoke-BootstrapTool -ToolArgs @("uv", "init", "--no-package", "--no-workspace", "--vcs", "git", $ProjectName) -WorkingDirectory $BaseDir
 $created = $true
 
 $BaseMap = Get-BaseTemplateMap -Ui $UiNormalized -ReleaseMode $ReleaseNormalized

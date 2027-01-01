@@ -20,6 +20,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -330,3 +331,183 @@ $bytes = [System.Text.Encoding]::UTF8.GetBytes($out)
     stdout = _run_powershell_prefix(driver, {"PARITY_PYPROJECT_SAMPLE": sample})
     ps_out = base64.b64decode(stdout.strip()).decode("utf-8")
     assert ps_out == py_out, (ps_out, py_out)
+
+
+# ---------------------------------------------------------------------------
+# Workspace auto-discovery regression guards (uv-spark root pyproject.toml)
+# ---------------------------------------------------------------------------
+
+# The single `uv init` call site in each bootstrapper. bootstrap.py wraps the
+# argv in _run([...]); bootstrap.ps1 wraps it in Invoke-BootstrapTool's
+# -ToolArgs @(...). Both captures stop before the project-name placeholder.
+UV_INIT_PY_RE = re.compile(r'\[\s*"uv",\s*"init",(.*?)\]', re.DOTALL)
+UV_INIT_PS1_RE = re.compile(
+    r'-ToolArgs\s*@\(\s*"uv",\s*"init",(.*?)\)\s*-WorkingDirectory', re.DOTALL
+)
+
+
+def _uv_init_tokens(body: str) -> list[str]:
+    """Split an extracted argv body into its quoted strings and bare names."""
+    return [quoted or bare for quoted, bare in re.findall(r'"([^"]+)"|(\$?[A-Za-z_][\w.]*)', body)]
+
+
+def test_uv_init_workspace_flags_parity_between_entrypoints() -> None:
+    """The ``uv init`` argv must be flag-for-flag identical in both entrypoints.
+
+    Workspace auto-discovery regression guard: uv-spark's root pyproject.toml
+    makes ``uv init``/``uv add`` register scaffolded projects as members of the
+    parent workspace (.venv/uv.lock pollution in the parent plus
+    "uv.lock was not generated!" in the project). Both bootstrappers must keep
+    --no-workspace on the init call, and their subprocess helpers must export
+    UV_NO_WORKSPACE=1 - the runtime half is proven by
+    test_uv_no_workspace_environment_parity_between_entrypoints.
+    """
+    py_matches = UV_INIT_PY_RE.findall(BOOTSTRAP_PY.read_text(encoding="utf-8"))
+    ps_matches = UV_INIT_PS1_RE.findall(BOOTSTRAP_PS1.read_text(encoding="utf-8"))
+    assert len(py_matches) == 1, (
+        f"expected exactly one `uv init` call in bootstrap.py, found {len(py_matches)}"
+    )
+    assert len(ps_matches) == 1, (
+        f"expected exactly one `uv init` call in bootstrap.ps1, found {len(ps_matches)}"
+    )
+
+    py_argv = _uv_init_tokens(py_matches[0])
+    ps_argv = _uv_init_tokens(ps_matches[0])
+    assert py_argv[-1] == "args.project_name", f"unexpected bootstrap.py init name: {py_argv}"
+    assert ps_argv[-1] == "$ProjectName", f"unexpected bootstrap.ps1 init name: {ps_argv}"
+    assert py_argv[:-1] == ps_argv[:-1], (
+        "uv init flag drift between the bootstrappers:\n"
+        f"  bootstrap.py:  {py_argv}\n"
+        f"  bootstrap.ps1: {ps_argv}"
+    )
+    flags = py_argv[:-1]
+    assert "--no-workspace" in flags, (
+        "bootstrap.py's uv init lost --no-workspace; scaffolded projects would be "
+        "absorbed into a parent uv workspace"
+    )
+    # Pin the full fixed argv so a silent flag swap cannot slip through the
+    # cross-file comparison above.
+    assert flags == ["--no-package", "--no-workspace", "--vcs", "git"], flags
+
+
+def test_uv_no_workspace_environment_parity_between_entrypoints(tmp_path: Path) -> None:
+    """Both subprocess helpers must export UV_NO_WORKSPACE=1 to their children.
+
+    bootstrap.py does it in ``_run`` (fresh env per call), bootstrap.ps1 in
+    ``Invoke-BootstrapTool`` (process env, saved and restored). This drives
+    both for real: a child process must see UV_NO_WORKSPACE=1, and the ps1
+    helper must restore the ambient value afterwards.
+    """
+    # --- bootstrap.py side --------------------------------------------------
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bootstrap_env_probe", BOOTSTRAP_PY)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    py_marker = tmp_path / "py_child_env.txt"
+    module._run(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys; open(sys.argv[1], 'w').write(os.environ.get('UV_NO_WORKSPACE', ''))",
+            str(py_marker),
+        ],
+        cwd=tmp_path,
+    )
+    assert py_marker.read_text(encoding="utf-8") == "1", (
+        "bootstrap.py _run() no longer exports UV_NO_WORKSPACE=1 to uv children"
+    )
+
+    # --- bootstrap.ps1 side ---------------------------------------------------
+    # The child command must not contain double quotes: PowerShell 5.1 native
+    # argument passing strips embedded quotes, so the child writes the value it
+    # sees to a marker file instead of echoing a string literal.
+    powershell = _find_powershell()
+    ps_marker = tmp_path / "ps_child_env.txt"
+    driver = r"""
+# Start from a clean slate so an ambient value cannot mask a missing injection.
+Remove-Item Env:UV_NO_WORKSPACE -ErrorAction SilentlyContinue
+Invoke-BootstrapTool -ToolArgs @($env:PARITY_PSEXAE, '-NoProfile', '-Command', '[System.IO.File]::WriteAllText($env:PARITY_MARKER, $env:UV_NO_WORKSPACE)') -WorkingDirectory $env:PARITY_WORKDIR
+$after = [Environment]::GetEnvironmentVariable("UV_NO_WORKSPACE", "Process")
+if ($null -eq $after) { $after = "<unset>" }
+[Console]::Out.WriteLine("AFTER=" + $after)
+"""
+    stdout = _run_powershell_prefix(
+        driver,
+        {
+            "PARITY_PSEXAE": powershell,
+            "PARITY_WORKDIR": str(tmp_path),
+            "PARITY_MARKER": str(ps_marker),
+        },
+    )
+    assert ps_marker.is_file() and ps_marker.read_text(encoding="utf-8") == "1", (
+        "Invoke-BootstrapTool children do not see UV_NO_WORKSPACE=1:\n"
+        f"marker={ps_marker.read_text(encoding='utf-8') if ps_marker.is_file() else '<missing>'}\n"
+        f"stdout:\n{stdout}"
+    )
+    assert "AFTER=<unset>" in stdout, (
+        "Invoke-BootstrapTool did not restore the ambient UV_NO_WORKSPACE:\n" + stdout
+    )
+
+
+def test_ps1_uv_init_isolates_from_parent_workspace(tmp_path: Path) -> None:
+    """Run bootstrap.ps1's OWN uv-init argv through Invoke-BootstrapTool for real.
+
+    Complements the flag-parity guard: inside a sandbox parent workspace
+    (sentinel pyproject.toml/uv.lock, exactly the uv-spark shape) the ps1
+    entry point must leave the parent byte-identical and produce an isolated
+    project with its own uv.lock and .venv - the live symptom of the
+    auto-discovery bug was .venv/uv.lock appearing in the parent repo.
+    """
+    if shutil.which("uv") is None:
+        pytest.fail(
+            "the ps1 workspace-isolation guard needs uv on PATH; refusing to report a silent pass"
+        )
+
+    match = UV_INIT_PS1_RE.search(BOOTSTRAP_PS1.read_text(encoding="utf-8"))
+    assert match is not None, "bootstrap.ps1 no longer contains a `uv init` call"
+    # The regex captures the argv body after the leading "uv", "init" tokens.
+    argv = ["uv", "init", *_uv_init_tokens(match.group(1))]
+    assert argv[-1] == "$ProjectName", argv
+    argv[-1] = "iso-ps1"
+    # The driver runs the argv exactly as bootstrap.ps1's scaffold line spells it.
+    ps_argv_literal = "@(" + ", ".join(f"'{token}'" for token in argv) + ")"
+
+    parent = tmp_path / "parent-repo"
+    projects = parent / "projects"
+    projects.mkdir(parents=True)
+    pyproject = parent / "pyproject.toml"
+    pyproject.write_text(
+        "# PARENT-PYPROJECT-SENTINEL\n"
+        '[project]\nname = "parent-repo"\nversion = "0.1.0"\n'
+        'requires-python = ">=3.12"\ndependencies = []\n\n[tool.uv]\npackage = false\n',
+        encoding="utf-8",
+    )
+    parent_lock = parent / "uv.lock"
+    parent_lock.write_text("# PARENT-LOCK-SENTINEL\n", encoding="utf-8")
+    pyproject_before = pyproject.read_bytes()
+    lock_before = parent_lock.read_bytes()
+
+    driver = f"""
+Invoke-BootstrapTool -ToolArgs {ps_argv_literal} -WorkingDirectory $env:PARITY_PROJECTS
+Invoke-BootstrapTool -ToolArgs @('uv', 'sync') -WorkingDirectory (Join-Path $env:PARITY_PROJECTS 'iso-ps1')
+"""
+    _run_powershell_prefix(driver, {"PARITY_PROJECTS": str(projects)})
+
+    project_dir = projects / "iso-ps1"
+    lock = project_dir / "uv.lock"
+    assert lock.is_file(), "bootstrap.ps1's uv init did not yield an isolated uv.lock"
+    lock_text = lock.read_text(encoding="utf-8")
+    assert 'name = "iso-ps1"' in lock_text, f"unexpected project lock:\n{lock_text}"
+    assert (project_dir / ".venv").exists(), "bootstrap.ps1's scaffold left no project .venv"
+    assert pyproject.read_bytes() == pyproject_before, (
+        "bootstrap.ps1's scaffold mutated the parent pyproject.toml"
+    )
+    assert parent_lock.read_bytes() == lock_before, (
+        "bootstrap.ps1's scaffold overwrote the parent uv.lock"
+    )
+    assert not (parent / ".venv").exists(), (
+        "bootstrap.ps1's scaffold created a .venv in the parent workspace"
+    )

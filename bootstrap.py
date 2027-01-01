@@ -306,6 +306,16 @@ def _compile_targets(ui: str) -> list[str]:
 
 def _run(cmd: list[str], *, cwd: Path) -> None:
     env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    # Strict workspace isolation (mirrored by bootstrap.ps1's Invoke-BootstrapTool):
+    # uv auto-discovers a workspace root by walking up from ``cwd``, so scaffolding
+    # inside a repo whose root pyproject.toml acts as a workspace (uv-spark itself!)
+    # turns every ``uv init``/``uv add`` into "Adding <name> as member of workspace
+    # ...": .venv and uv.lock are then created in the PARENT repo - polluting its
+    # pyproject.toml/uv.lock - while the project never gets its own lock and the
+    # scaffold's "uv.lock was not generated!" guard fires. UV_NO_WORKSPACE=1 makes
+    # every uv subprocess ignore ancestor workspaces entirely; the ``uv init`` call
+    # in main() additionally passes --no-workspace explicitly.
+    env["UV_NO_WORKSPACE"] = "1"
     res = subprocess.run(cmd, cwd=cwd, env=env, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
         raise RuntimeError(f"Command failed ({' '.join(cmd)}) with exit code {res.returncode}")
@@ -3160,7 +3170,15 @@ def main(argv: list[str] | None = None) -> int:
     base_dir.mkdir(parents=True, exist_ok=True)
     created = False
     try:
-        _run(["uv", "init", "--no-package", "--vcs", "git", args.project_name], cwd=base_dir)
+        # --no-workspace keeps the new project standalone even when base_dir sits
+        # inside another uv workspace (uv-spark's own projects/ tree): without it
+        # uv registers the directory as a workspace member and resolves .venv and
+        # uv.lock at the workspace root instead of inside the project. _run() also
+        # exports UV_NO_WORKSPACE=1 for every uv call of the scaffold.
+        _run(
+            ["uv", "init", "--no-package", "--no-workspace", "--vcs", "git", args.project_name],
+            cwd=base_dir,
+        )
         created = True
         _scaffold_project(args, platform_label, ci_matrix, base_dir, project_dir)
     except BaseException:

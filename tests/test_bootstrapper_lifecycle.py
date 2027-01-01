@@ -11,7 +11,9 @@ nothing.
 
 These tests drive the real ``_rollback_project_dir``/``main`` code paths and the
 real PowerShell cleanup command against synthetic read-only ``.git`` trees.
-Everything is offline: no ``uv init``, no network, no scaffolding.
+Everything is offline: no network, no full scaffolds - the workspace-isolation
+regression runs the real dependency-free ``uv init``/``uv sync`` pair, which
+resolves without any registry access.
 """
 
 from __future__ import annotations
@@ -191,6 +193,92 @@ def test_preflight_runs_before_any_directory_is_created(
     assert scaffold.index("Assert-GitIdentity") < mkdir, (
         "ps1 creates -OutputDir before git preflight"
     )
+
+
+def _build_parent_workspace_sandbox(root: Path) -> tuple[Path, bytes, bytes]:
+    """Create ``root`` as a stand-in for a uv-workspace parent repo.
+
+    Mirrors the uv-spark layout that triggered the workspace auto-discovery
+    bug: a root ``pyproject.toml`` (uv treats an ancestor pyproject.toml as a
+    workspace root while walking up from ``projects/<name>``) plus a tracked
+    ``uv.lock``. Both carry sentinels so any parent mutation is byte-detectable.
+    Returns ``(projects_dir, pyproject_bytes_before, uv_lock_bytes_before)``.
+    """
+    projects = root / "projects"
+    projects.mkdir(parents=True)
+    pyproject = root / "pyproject.toml"
+    pyproject.write_text(
+        "# PARENT-PYPROJECT-SENTINEL\n"
+        '[project]\nname = "parent-repo"\nversion = "0.1.0"\n'
+        'requires-python = ">=3.12"\ndependencies = []\n\n[tool.uv]\npackage = false\n',
+        encoding="utf-8",
+    )
+    lock = root / "uv.lock"
+    lock.write_text("# PARENT-LOCK-SENTINEL\n", encoding="utf-8")
+    return projects, pyproject.read_bytes(), lock.read_bytes()
+
+
+def test_scaffold_inside_parent_workspace_stays_isolated(
+    tmp_path: Path, bootstrap_module, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Workspace auto-discovery regression: scaffolding inside a parent repo.
+
+    uv discovers a workspace root by walking up from the working directory, so
+    ``uv run bootstrap.py my-api`` inside uv-spark (whose root gained a
+    pyproject.toml) used to make ``uv init``/``uv add`` register the new project
+    as a workspace member ("Adding my-api as member of workspace ..."):
+    .venv and uv.lock were created in the PARENT repo - polluting its
+    pyproject.toml/uv.lock - while projects/my-api never got its own lock and
+    the scaffold died on "uv.lock was not generated!".
+
+    This guard drives the REAL main() path (real ``uv init`` through the real
+    ``_run`` - which must inject UV_NO_WORKSPACE=1 - with only the template
+    copying stubbed out for its lock/venv-generating core, so the test stays
+    offline) inside a sandbox whose parent pyproject.toml/uv.lock carry
+    sentinels, then proves the parent is byte-identical afterwards while the
+    project owns an isolated uv.lock and .venv.
+    """
+    if shutil.which("uv") is None:
+        pytest.fail(
+            "the workspace-isolation regression guard needs uv on PATH; "
+            "refusing to report a silent pass"
+        )
+
+    parent = tmp_path / "parent-repo"
+    projects_dir, pyproject_before, lock_before = _build_parent_workspace_sandbox(parent)
+
+    # An ambient UV_NO_WORKSPACE would mask a removal of _run()'s injection.
+    monkeypatch.delenv("UV_NO_WORKSPACE", raising=False)
+    monkeypatch.setattr(bootstrap_module, "_preflight_uv", lambda: None)
+    monkeypatch.setattr(bootstrap_module, "_preflight_git_identity", lambda: None)
+
+    def _isolation_scaffold(args, platform_label, ci_matrix, base_dir, project_dir):
+        # The isolation-critical core of the real scaffold: ``uv add`` creates
+        # the project's own .venv and uv.lock. ``uv sync`` is that step without
+        # registry traffic (dependency-free project -> resolves offline).
+        bootstrap_module._run(["uv", "sync"], cwd=project_dir)
+
+    monkeypatch.setattr(bootstrap_module, "_scaffold_project", _isolation_scaffold)
+    assert bootstrap_module.main(["iso-demo", "--output-dir", str(projects_dir)]) == 0
+
+    project_dir = projects_dir / "iso-demo"
+    lock = project_dir / "uv.lock"
+    assert lock.is_file(), "the scaffolded project did not get its own uv.lock"
+    lock_text = lock.read_text(encoding="utf-8")
+    assert 'name = "iso-demo"' in lock_text, f"unexpected project lock:\n{lock_text}"
+    assert (project_dir / ".venv").exists(), "the scaffolded project did not get its own .venv"
+
+    # The parent workspace must be untouched, byte for byte ...
+    assert (parent / "pyproject.toml").read_bytes() == pyproject_before, (
+        "the scaffold mutated the parent pyproject.toml (workspace member pollution)"
+    )
+    assert (parent / "uv.lock").read_bytes() == lock_before, (
+        "the scaffold overwrote the parent uv.lock (workspace member pollution)"
+    )
+    assert not (parent / ".venv").exists(), "the scaffold created a .venv in the parent workspace"
+    known = {"projects", "pyproject.toml", "uv.lock"}
+    leaked = sorted(entry.name for entry in parent.iterdir() if entry.name not in known)
+    assert not leaked, f"the scaffold leaked {leaked} into the parent workspace root"
 
 
 def test_missing_tool_guidance_matches_across_entrypoints() -> None:
