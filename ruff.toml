@@ -1,0 +1,22 @@
+# Ruff configuration for the bootstrapper template repository itself.
+#
+# Mirrors the [tool.ruff] block generated into every scaffolded project so the
+# template gate (`ruff check` / `ruff format --check` in self-test.yml) applies
+# the same rules and line length the bootstrapped projects enforce on their own
+# code. The rule set is pinned explicitly (ruff's classic default selection:
+# the pycodestyle E4/E7/E9 subset plus pyflakes) so the gate stays stable
+# across ruff versions and machines.
+line-length = 100
+target-version = "py312"
+
+# Audit L-A: never lint the scaffolded output. pytest.ini already keeps pytest out
+# of `projects/` via norecursedirs; ruff needs the same rule, or `ruff format
+# --check .` starts failing the moment a scaffold exists (self-test.yml only
+# passes today because its ruff steps happen to run before the scaffold step).
+# `extend-exclude` rather than `exclude` on purpose: a plain `exclude` REPLACES
+# ruff's built-in list (.git, .venv, build/, dist/, ...) and would pull those
+# back in, and inside [lint] it is silently ignored.
+extend-exclude = ["projects"]
+
+[lint]
+select = ["E4", "E7", "E9", "F"]

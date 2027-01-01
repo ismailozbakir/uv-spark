@@ -1,0 +1,94 @@
+name: Bootstrapper Self-Test
+on:
+  push:
+    # Audit M-D: only pure documentation is skipped. AGENTS.md is deliberately
+    # NOT ignored - it is a template copied verbatim into every scaffolded
+    # project, so editing it must still run the parity and lifecycle guards.
+    paths-ignore: ["README.md", "README.tr.md", "LICENSE"]
+  pull_request:
+    paths-ignore: ["README.md", "README.tr.md", "LICENSE"]
+  workflow_dispatch:
+
+# Audit M-D: a superseded run on the same ref is cancelled instead of burning
+# another three-runner matrix to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Audit M-D: least-privilege token - this workflow only checks source out.
+permissions:
+  contents: read
+
+jobs:
+  verify-scaffolder:
+    # Audit M-D: bound the job so a hung scaffold cannot consume 6h of minutes.
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      GIT_AUTHOR_NAME: "CI Bot"
+      GIT_AUTHOR_EMAIL: "ci@example.com"
+      GIT_COMMITTER_NAME: "CI Bot"
+      GIT_COMMITTER_EMAIL: "ci@example.com"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      - name: Install Linux Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libxkbcommon-x11-0 libxcb-cursor0
+
+      - name: Syntax check bootstrap.py
+        run: uv run python -m py_compile bootstrap.py
+
+      # Repo-root gates for the template sources themselves (ruff.toml pins the
+      # same rule set + line length the scaffolded projects enforce).
+      # Audit M-D: the ruff version is pinned. `ruff format --check` output
+      # changes between releases, so an unpinned `uvx ruff` can turn the gate red
+      # on an unrelated upstream publish.
+      - name: Ruff check (repo templates)
+        run: uvx ruff==0.17.8 check .
+
+      - name: Ruff format check (repo templates)
+        run: uvx ruff==0.17.8 format --check .
+
+      - name: Worker pool tests (repo root, core.worker_pool via conftest.py)
+        run: uv run --no-project --with pytest --python 3.12 pytest test_worker_pool.py
+
+      - name: Bootstrapper parity guard (bootstrap.py vs bootstrap.ps1 templates)
+        run: uv run --no-project --with pytest --python 3.12 pytest tests/test_bootstrapper_parity.py
+
+      # Audit M-C: rollback/preflight behaviour. The parity guard only compares
+      # generated file *contents*, so a disabled rollback used to pass CI.
+      - name: Bootstrapper lifecycle guard (rollback + preflight)
+        run: uv run --no-project --with pytest --python 3.12 pytest tests/test_bootstrapper_lifecycle.py
+
+      - name: Scaffold and verify all UI stacks (none, streamlit, textual, fastapi, desktop, mobile, gradio)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for ui in none streamlit textual fastapi desktop mobile gradio; do
+            args=("test-$ui" --platforms all --with-worker-pool --output-dir ./projects)
+            if [ "$ui" != "none" ]; then
+              args+=(--ui "$ui")
+            fi
+            uv run ./bootstrap.py "${args[@]}"
+            uv run --directory "./projects/test-$ui" just check
+          done
+          uv run --directory "./projects/test-desktop" python scripts/package_desktop.py --help
+          uv run --directory "./projects/test-desktop" python scripts/build_installer.py --help
+          uv run --directory "./projects/test-mobile" python scripts/build_mobile.py --help
+
+      - name: Verify Windows PowerShell parity with bootstrap.py
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\bootstrap.ps1 ps1-desktop -Platforms all -Ui desktop -WithWorkerPool -OutputDir .\projects
+          uv run --directory .\projects\ps1-desktop just check

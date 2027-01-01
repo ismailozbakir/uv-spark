@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 1024 1024"
+     width="1024"
+     height="1024"
+     role="img"
+     aria-label="uv-spark logo">
+
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070a17" />
+      <stop offset="100%" stop-color="#04060f" />
+    </linearGradient>
+
+    <linearGradient id="chevronGrad" x1="20%" y1="15%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#00f2fe" />
+      <stop offset="50%" stop-color="#4facfe" />
+      <stop offset="100%" stop-color="#7c3aed" />
+    </linearGradient>
+
+    <linearGradient id="goldBoltGrad" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#fff3b0" />
+      <stop offset="30%" stop-color="#ffd166" />
+      <stop offset="70%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#b45309" />
+    </linearGradient>
+
+    <linearGradient id="goldRimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fef9c3" />
+      <stop offset="50%" stop-color="#fbbf24" />
+      <stop offset="100%" stop-color="#d97706" />
+    </linearGradient>
+
+    <linearGradient id="barGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3b82f6" />
+      <stop offset="100%" stop-color="#8b5cf6" />
+    </linearGradient>
+
+    <filter id="balancedGlow"
+            x="-25%" y="-25%"
+            width="150%" height="150%">
+
+      <feGaussianBlur stdDeviation="13" result="softBlur" />
+
+      <feComponentTransfer in="softBlur" result="subtleGlow">
+        <feFuncA type="linear" slope="0.62" />
+      </feComponentTransfer>
+
+      <feMerge>
+        <feMergeNode in="subtleGlow" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+
+    </filter>
+  </defs>
+
+  <!-- Background -->
+  <rect x="24" y="24"
+        width="976" height="976"
+        rx="220" ry="220"
+        fill="url(#bgGrad)"
+        stroke="#1e293b"
+        stroke-width="8" />
+
+  <g filter="url(#balancedGlow)">
+
+    <!-- Terminal Chevron -->
+    <path d="M 275 275 L 485 512 L 275 749"
+          fill="none"
+          stroke="url(#chevronGrad)"
+          stroke-width="76"
+          stroke-linecap="round"
+          stroke-linejoin="round" />
+
+    <!-- Lightning Bolt -->
+    <path d="M 695 255 L 545 455 H 645 L 595 620 L 755 415 H 655 Z"
+          fill="url(#goldBoltGrad)"
+          stroke="url(#goldRimGrad)"
+          stroke-width="10"
+          stroke-linejoin="round" />
+
+    <!-- Terminal Cursor -->
+    <rect x="520" y="688"
+          width="265" height="66"
+          rx="33" ry="33"
+          fill="url(#barGrad)" />
+
+  </g>
+
+</svg>
