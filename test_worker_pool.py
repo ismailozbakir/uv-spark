@@ -241,12 +241,18 @@ def test_blocking_sync_handler_keeps_event_loop_responsive(tmp_path: Path) -> No
         loop_free = asyncio.Event()
         progress: list[str] = []
 
-        pool = AsyncWorkerPool(db_path=db, num_workers=2, poll_interval=0.02, lease_timeout=0.25)
+        # lease_timeout 0.6s -> heartbeat every lease_timeout/3 = 0.2s (see
+        # AsyncWorkerPool._heartbeat_loop), so a heartbeat that is late by well
+        # under 0.4s still cannot let the lease lapse. The old 0.25s/0.083s pair
+        # left only ~0.17s of slack, which a loaded GitHub Actions Windows
+        # runner (2-core class, slow SQLite + timer coalescing) eats through:
+        # the lease was seen 55ms stale there.
+        pool = AsyncWorkerPool(db_path=db, num_workers=2, poll_interval=0.02, lease_timeout=0.6)
 
         @pool.handler("blocker")
         def blocker(payload: Any, ctx: TaskContext) -> str:
             progress.append("blocking:start")
-            time.sleep(1.2)  # blocks a worker thread, never the event loop
+            time.sleep(1.5)  # blocks a worker thread, never the event loop
             progress.append("blocking:end")
             return f"done-{payload['i']}"
 
@@ -264,9 +270,15 @@ def test_blocking_sync_handler_keeps_event_loop_responsive(tmp_path: Path) -> No
             # the whole sleep and this wait could only fire after it ends.
             await asyncio.wait_for(loop_free.wait(), timeout=0.5)
 
-            # Past the original lease deadline: only a live heartbeat loop can
-            # keep extending the lease while the handler blocks.
-            await asyncio.sleep(0.3)
+            # Past the lease deadline: only a live heartbeat loop can keep
+            # extending the lease while the handler blocks. This wait has to sit
+            # BETWEEN two bounds or the assertion stops proving anything:
+            #   > lease_timeout (0.6s) - otherwise the assertion is also satisfied
+            #     by a lease that was never extended at all, and a DEAD heartbeat
+            #     passes (measured: 0.45s here let a no-op heartbeat through 6/6);
+            #   < the handler's sleep (1.5s) - the task must still be RUNNING.
+            # 0.8s clears the deadline by ~0.2s and still has 0.7s of handler left.
+            await asyncio.sleep(0.8)
             rec = await pool.get_task(tid_blocker)
             assert rec is not None and rec.status == TaskStatus.RUNNING
             assert rec.lease_expires_at is not None
