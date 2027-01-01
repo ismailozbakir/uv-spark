@@ -642,7 +642,8 @@ def _build_ui_files(ui: str, pkg_name: str, platform_label: str) -> dict[str, st
     if ui == "streamlit":
         files[".streamlit/config.toml"] = (
             '[theme]\nbase = "dark"\nbaseFontSize = 16\n\n[server]\n'
-            'address = "127.0.0.1"\nheadless = true\n'
+            'address = "127.0.0.1"\nheadless = true\n\n[browser]\n'
+            "gatherUsageStats = false\n"
         )
         files["app.py"] = _render(
             """from __future__ import annotations

@@ -1948,6 +1948,9 @@ baseFontSize = 16
 address = "127.0.0.1"
 headless = true
 
+[browser]
+gatherUsageStats = false
+
 '@
 
 $Tpl042 = @'

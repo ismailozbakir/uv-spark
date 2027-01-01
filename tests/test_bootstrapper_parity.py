@@ -341,6 +341,59 @@ $bytes = [System.Text.Encoding]::UTF8.GetBytes($out)
 
 
 # ---------------------------------------------------------------------------
+# Offline telemetry guard (streamlit stack)
+# ---------------------------------------------------------------------------
+
+
+def test_streamlit_config_disables_telemetry_in_both_bootstrappers() -> None:
+    """Offline-telemetry guard: the generated .streamlit/config.toml opts out.
+
+    The streamlit twin of the Gradio stack's ``analytics_enabled=False``: without
+    ``[browser] gatherUsageStats = false`` a scaffolded app phones home to
+    Streamlit's usage-stats backend on first run. Both entrypoints are rendered
+    for real - bootstrap.py's own builder vs. bootstrap.ps1's template library
+    through PowerShell - and both must carry the opt-out, verified semantically
+    through ``tomllib`` (valid TOML, ``browser.gatherUsageStats is False``) and
+    byte-for-byte identical across the two bootstrappers.
+    """
+    import base64
+    import importlib.util
+    import tomllib
+
+    spec = importlib.util.spec_from_file_location("bootstrap_telemetry_probe", BOOTSTRAP_PY)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    py_config = module._build_ui_files("streamlit", PKG_NAME, PLATFORM_LABEL)[
+        ".streamlit/config.toml"
+    ]
+
+    driver = r"""
+$norm = { param($Text) return $Text.Replace("`r`n", "`n").Replace("`r", "`n") }
+$files = Get-UiFileMap -Ui "streamlit"
+$text = & $norm $files[".streamlit/config.toml"]
+$bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+[Convert]::ToBase64String($bytes)
+"""
+    stdout = _run_powershell_prefix(driver)
+    ps_config = base64.b64decode(stdout.strip()).decode("utf-8")
+
+    for side, config in (("bootstrap.py", py_config), ("bootstrap.ps1", ps_config)):
+        assert "gatherUsageStats = false" in config, (
+            f"{side}'s generated .streamlit/config.toml lost the telemetry opt-out:\n{config}"
+        )
+        parsed = tomllib.loads(config)
+        assert parsed["browser"]["gatherUsageStats"] is False, (
+            f"{side}'s .streamlit/config.toml does not disable telemetry:\n{config}"
+        )
+    assert py_config == ps_config, (
+        "streamlit .streamlit/config.toml drift between the bootstrappers:\n"
+        f"bootstrap.py:  {py_config!r}\nbootstrap.ps1: {ps_config!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Workspace auto-discovery regression guards (uv-spark root pyproject.toml)
 # ---------------------------------------------------------------------------
 
