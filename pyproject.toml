@@ -1,0 +1,29 @@
+# uv-spark's OWN maintainer version anchor (repo scope only - the scaffold
+# templates in bootstrap.py / bootstrap.ps1 / worker_pool.py / AGENTS.md are
+# untouched and generated projects keep their own pyproject.toml + `just bump`).
+#
+# `[project] version` is the single source of truth for releases: scripts/bump.py
+# syncs it together with uv.lock, .github/workflows/release.yml reads it via
+# tomllib to tag/publish GitHub Releases, and tests/test_repo_version.py pins
+# every version surface against this file (dynamic reads - never hardcoded).
+[project]
+name = "uv-spark"
+version = "0.1.0"
+description = "Cross-platform zero-dependency uv project scaffolder with byte-parity Python/PowerShell outputs"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    # Audit M-D parity: the ruff version is pinned exactly like the CI gates
+    # (`uvx ruff==0.17.8 ...`), so `uv run ruff ...` and CI cannot disagree.
+    "ruff==0.17.8",
+    # Root justfile task runner - the same tool the generated projects ship as
+    # a dev dependency; `uv run just ...` is the maintainer command surface.
+    "rust-just",
+]
+
+[tool.uv]
+package = false

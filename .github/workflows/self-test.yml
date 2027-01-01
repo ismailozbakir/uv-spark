@@ -69,6 +69,13 @@ jobs:
       - name: Bootstrapper lifecycle guard (rollback + preflight)
         run: uv run --no-project --with pytest --python 3.12 pytest tests/test_bootstrapper_lifecycle.py
 
+      # Repo-scoped release automation (ported from the llm-eval-lab maintainer
+      # workflow): the version anchor (pyproject.toml), its CHANGELOG section and
+      # the release workflow wiring must stay in sync. scripts/bump.py runs this
+      # same guard as its final verification step.
+      - name: Repo version-sync guard (pyproject.toml + CHANGELOG.md + release.yml)
+        run: uv run --no-project --with pytest --python 3.12 pytest tests/test_repo_version.py
+
       - name: Scaffold and verify all UI stacks (none, streamlit, textual, fastapi, desktop, mobile, gradio)
         shell: bash
         run: |

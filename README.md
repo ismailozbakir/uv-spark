@@ -119,6 +119,49 @@ uv run just check        # run all lint, formatting, and test gates in one shot
 uv run just bump 0.2.0   # run tests, bump SemVer, update CHANGELOG.md
 ```
 
+## 🛠️ Maintainer: Versioning & Releases
+
+`uv-spark` maintains its own releases with the same automation pattern it teaches generated projects - but strictly repo-scoped: the scaffold templates (`bootstrap.py`, `bootstrap.ps1`, `worker_pool.py`, `AGENTS.md`) are never version-anchored to this repository, and generated projects keep their own `version` field and `uv run just bump` recipe.
+
+### Version anchor
+
+- [`pyproject.toml`](pyproject.toml) → `[project] version` is the single source of truth (kept in sync with `uv.lock` by `uv version`; `package = false` - the repo tooling runs from source).
+- [`.python-version`](.python-version) pins the maintainer environment to the same Python 3.12 the CI gates use.
+- [`CHANGELOG.md`](CHANGELOG.md) follows Keep a Changelog; every declared version must have a `## [v<version>]` section.
+
+### Cutting a release
+
+```bash
+uv run just bump 0.2.0          # idempotent; a leading "v" is tolerated
+```
+
+`uv run just bump` drives the root `justfile`'s `bump` recipe, which invokes the ported `scripts/bump.py` engine (llm-eval-lab maintainer workflow):
+
+1. validates strict `MAJOR.MINOR.PATCH` SemVer,
+2. syncs `pyproject.toml` + `uv.lock` via `uv version` (direct-edit fallback when uv is missing),
+3. prepends a `## [v0.2.0]` CHANGELOG section derived from `git log <latest-tag>..HEAD` (`feat` → Added, `fix` → Fixed, everything else → Changed; `chore(release)` commits excluded; existing hand-written sections are never clobbered; `TODO:` placeholders are never written),
+4. runs `tests/test_repo_version.py` - the version-sync guard that reads every expectation dynamically from `pyproject.toml` (version literals are never hardcoded).
+
+Curate the generated section, then commit and push to `main`:
+
+```bash
+git add pyproject.toml uv.lock CHANGELOG.md
+git commit -m "chore(release): bump version to v0.2.0"
+git push
+```
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) then publishes the GitHub Release automatically:
+
+- **new tag** → `gh release create v0.2.0` with the curated CHANGELOG section prepended to GitHub's auto-generated notes;
+- **tag already exists** (e.g. CHANGELOG.md refined after the release) → `gh release edit` refreshes the live notes;
+- manual runs are available via **workflow_dispatch** on the Actions tab.
+
+Pre-push gates (the root `justfile` recipes - ruff is version-pinned in `pyproject.toml`, mirroring the CI gates):
+
+```bash
+uv run just        # list all maintainer recipes (default / test / lint / fmt / check / bump)
+uv run just check  # ruff check + ruff format --check + compileall SyntaxWarning gate + full pytest suite
+```
 ## License
 
 [MIT](LICENSE)

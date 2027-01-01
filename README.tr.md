@@ -119,6 +119,49 @@ uv run just check        # tüm lint, format ve test kapılarını tek komutla �
 uv run just bump 0.2.0   # testleri koşar, SemVer sürümünü yükseltir, CHANGELOG.md günceller
 ```
 
+## 🛠️ Bakım: Sürüm Yönetimi ve Yayınlar
+
+`uv-spark`, ürettiği projelere öğrettiği otomasyon deseniyle kendi sürümlerini yönetir - ancak katı biçimde depo kapsamındadır: şablonlar (`bootstrap.py`, `bootstrap.ps1`, `worker_pool.py`, `AGENTS.md`) bu depoya sürüm çıpası olarak bağlanmaz; üretilen projeler kendi `version` alanlarını ve `uv run just bump` kısayolunu korur.
+
+### Sürüm Çapası
+
+- [`pyproject.toml`](pyproject.toml) → `[project] version` tek doğruluk kaynağıdır (`uv version` ile `uv.lock` ile eşitlenir; `package = false` - depo araçları kaynaktan çalışır).
+- [`.python-version`](.python-version) bakım ortamını CI kapılarının kullandığı aynı Python 3.12 sürümüne sabitler.
+- [`CHANGELOG.md`](CHANGELOG.md) Keep a Changelog biçimini izler; beyan edilen her sürümün bir `## [v<surum>]` bölümü olmalıdır.
+
+### Sürüm Yayımlama
+
+```bash
+uv run just bump 0.2.0          # tekrar çalıştırılabilir (idempotent); başındaki "v" tolere edilir
+```
+
+`uv run just bump`, kök `justfile`'ın `bump` tarifesi üzerinden uyarlanmış `scripts/bump.py` motorunu çalıştırır (llm-eval-lab bakım iş akışı):
+
+1. katı `MAJOR.MINOR.PATCH` SemVer doğrular,
+2. `uv version` ile `pyproject.toml` + `uv.lock` dosyalarını eşitler (uv yoksa doğrudan düzenleme yedeğine düşer),
+3. `git log <en-son-etiket>..HEAD` kayıtlarından türetilen `## [v0.2.0]` CHANGELOG bölümünü en üste ekler (`feat` → Added, `fix` → Fixed, diğer tümü → Changed; `chore(release)` commit'leri hariç tutulur; mevcut elle yazılmış bölümler asla ezilmez; `TODO:` yer tutucuları asla yazılmaz),
+4. tüm beklentileri `pyproject.toml` dosyasından dinamik olarak okuyan sürüm eşitleme koruması `tests/test_repo_version.py` test paketini koşar (sürüm değerleri asla sabit kodlanmaz).
+
+Oluşturulan bölümü gözden geçirin, ardından commit'leyip `main` dalına push'layın:
+
+```bash
+git add pyproject.toml uv.lock CHANGELOG.md
+git commit -m "chore(release): bump version to v0.2.0"
+git push
+```
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) ardından GitHub Release'i otomatik olarak yayımlar:
+
+- **yeni etiket** → düzenlenmiş CHANGELOG bölümü, GitHub'ın otomatik oluşturduğu notların başına eklenerek `gh release create v0.2.0` çalıştırılır;
+- **etiket zaten varsa** (örn. yayından sonra CHANGELOG.md zenginleştirildiyse) → `gh release edit` canlı notları tazeler;
+- Actions sekmesindeki **workflow_dispatch** ile elle çalıştırma mümkündür.
+
+Push öncesi kapılar (kök `justfile` tarifeleri - ruff, `pyproject.toml` içinde sürümü sabitlenmiş haliyle CI kapılarını yansıtır):
+
+```bash
+uv run just        # tüm bakım tarifelerini listeler (default / test / lint / fmt / check / bump)
+uv run just check  # ruff check + ruff format --check + compileall SyntaxWarning kapısı + tam pytest paketi
+```
 ## Lisans
 
 [MIT](LICENSE)
