@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import threading
 import time
@@ -72,29 +73,37 @@ def test_compute_backoff_modes() -> None:
     # Astronomically large attempts cap cleanly - never a mult ** 10**18.
     for attempt in (10**9, 10**18):
         assert compute_backoff(attempt, base_delay=1.0, max_delay=60.0, jitter="none") == 60.0
-    # Tiny base with a huge multiplier stays bounded through BOTH exits: the
-    # log bound (cap/base finite -> cap) and the OverflowError belt (ln of an
-    # overflowing cap/base -> inf sends it to the product path, which then
-    # cannot represent mult ** exp).
+    # Tiny base with a huge multiplier: the log-space product is exact and
+    # stays bounded - ln(1e-300) + 2*ln(1e200) = 100*ln(10), i.e. ~1e100 -
+    # while the 60.0-cap variant trips the threshold (attempt 2 >= ~1.51).
     assert (
         compute_backoff(2, base_delay=1e-300, max_delay=60.0, multiplier=1e200, jitter="none")
         == 60.0
     )
+    assert compute_backoff(
+        2, base_delay=1e-300, max_delay=1e308, multiplier=1e200, jitter="none"
+    ) == pytest.approx(math.exp(math.log(1e-300) + 2 * math.log(1e200)), rel=1e-12)
+    # Subnormal base_delay (5e-324) against a huge cap: the permanent
+    # log-space form computes the TRUE product (~4.94e292, under the cap)
+    # instead of clamping, and caps exactly once the product genuinely
+    # exceeds max_delay (attempt 3).
+    assert compute_backoff(
+        2, base_delay=5e-324, max_delay=1e308, multiplier=1e308, jitter="none"
+    ) == pytest.approx(math.exp(math.log(5e-324) + 2 * math.log(1e308)), rel=1e-12)
     assert (
-        compute_backoff(2, base_delay=1e-300, max_delay=1e308, multiplier=1e200, jitter="none")
-        == 1e308
-    )
-    # Subnormal base_delay (5e-324) against a huge cap: cap / base itself
-    # overflows to inf, so the bound must use ln(cap) - ln(base). Case 1 hits
-    # the OverflowError belt (mult ** exp unrepresentable while the true
-    # product would fit); case 2 computes the exact subnormal-scale product.
-    assert (
-        compute_backoff(2, base_delay=5e-324, max_delay=1e308, multiplier=1e308, jitter="none")
+        compute_backoff(3, base_delay=5e-324, max_delay=1e308, multiplier=1e308, jitter="none")
         == 1e308
     )
     assert compute_backoff(
         2, base_delay=5e-324, max_delay=1e308, multiplier=1e150, jitter="none"
     ) == pytest.approx(5e-324 * (1e150**2))
+    # Huge int attempt: the threshold is an int-vs-float COMPARISON, so
+    # 10**1000 is never converted to float (float(10**1000) itself raises
+    # OverflowError: int too large to convert to float).
+    assert (
+        compute_backoff(10**1000, base_delay=1.0, max_delay=60.0, multiplier=2.0, jitter="none")
+        == 60.0
+    )
 
     # Randomized extreme-input invariant across all jitter modes: the result
     # always stays inside [0.0, max_delay] and never raises OverflowError.

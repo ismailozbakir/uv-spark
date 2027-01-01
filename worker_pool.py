@@ -445,22 +445,26 @@ def compute_backoff(
     elif attempt == 0 or mult <= 1.0:
         raw = min(cap, base)
     else:
-        exp = attempt
-        # base * mult**exp >= cap  <=>  exp * ln(mult) >= ln(cap) - ln(base).
-        # The difference form matters: cap / base overflows to inf for a
-        # subnormal base_delay (e.g. 5e-324) against a huge cap, and an inf
-        # bound silently degrades every such case to the product path even
-        # though the comparison is perfectly finite in ln(cap) - ln(base).
-        if exp * math.log(mult) >= math.log(cap) - math.log(base):
+        # Permanent log-space form: nothing but the final result is ever
+        # exponentiated, so neither cap / base (subnormal base) nor
+        # mult ** attempt (huge multiplier/attempt) can overflow mid-flight.
+        log_base = math.log(base)
+        log_cap = math.log(cap)
+        log_mult = math.log(mult)
+        # attempt >= (ln(cap) - ln(base)) / ln(mult) is the exact cap
+        # condition, and it is an int-vs-float COMPARISON: a huge int
+        # attempt like 10**1000 never has to become a float (which would
+        # raise OverflowError: int too large to convert to float).
+        threshold = (log_cap - log_base) / log_mult
+        if attempt >= threshold:
             raw = cap
         else:
+            log_result = log_base + attempt * log_mult
             try:
-                raw = min(cap, base * (mult**exp))
+                # attempt < threshold keeps log_result below ln(cap) up to
+                # last-ulp rounding; the guard catches that single edge.
+                raw = min(cap, math.exp(log_result))
             except OverflowError:
-                # Belt-and-suspenders: even with a finite bound, mult ** exp
-                # alone can be unrepresentable while base * (mult ** exp)
-                # would fit (subnormal base, huge multiplier); cap is the
-                # safe, bounded answer there.
                 raw = cap
     if jitter == "none":
         return raw
