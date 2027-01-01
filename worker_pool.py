@@ -435,8 +435,29 @@ def compute_backoff(
     mult = _validate_positive_number(multiplier, "multiplier")
     if base > cap:
         raise ValueError("base_delay cannot exceed max_delay")
-    growth = mult ** min(attempt, 64)
-    raw = min(cap, base * growth) if math.isfinite(base * growth) else cap
+    # Overflow-safe growth: bound the product in log space BEFORE any
+    # exponentiation can overflow IEEE-754 float64. The old
+    # ``mult ** min(attempt, 64)`` raised OverflowError for e.g.
+    # multiplier=1e308 with attempt=2 - long before ``base * growth`` was
+    # ever compared to the cap, so ``math.isfinite`` could never rescue it.
+    if base == 0.0:
+        raw = 0.0
+    elif attempt == 0 or mult <= 1.0:
+        raw = min(cap, base)
+    else:
+        exp = attempt
+        # base * mult**exp >= cap  <=>  exp * ln(mult) >= ln(cap / base)
+        if exp * math.log(mult) >= math.log(cap / base):
+            raw = cap
+        else:
+            try:
+                raw = min(cap, base * (mult**exp))
+            except OverflowError:
+                # Belt-and-suspenders: ln(cap / base) itself overflows to inf
+                # for a denormal-tiny base against a huge cap, which sends the
+                # log bound to the product path even when mult ** exp cannot
+                # be represented; cap is the safe, bounded answer there.
+                raw = cap
     if jitter == "none":
         return raw
     rand = rng if rng is not None else random

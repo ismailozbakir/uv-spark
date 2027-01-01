@@ -55,6 +55,54 @@ def test_compute_backoff_modes() -> None:
     with pytest.raises(ValueError, match="jitter must be 'full', 'equal', or 'none'"):
         compute_backoff(1, base_delay=1.0, max_delay=10.0, jitter="ful")
 
+    # --- Overflow boundary cases -------------------------------------------
+    # mult ** attempt explodes with OverflowError for huge multipliers long
+    # before base * growth is ever compared to the cap; the log-space bound
+    # must short-circuit to max_delay instead (regression: the old
+    # ``mult ** min(attempt, 64)`` raised before isfinite could see it).
+    assert (
+        compute_backoff(2, base_delay=1.0, max_delay=1e308, multiplier=1e308, jitter="none")
+        == 1e308
+    )
+    # base_delay == 0.0 short-circuits before any exponentiation.
+    assert (
+        compute_backoff(10**18, base_delay=0.0, max_delay=1e308, multiplier=1e308, jitter="none")
+        == 0.0
+    )
+    # Astronomically large attempts cap cleanly - never a mult ** 10**18.
+    for attempt in (10**9, 10**18):
+        assert compute_backoff(attempt, base_delay=1.0, max_delay=60.0, jitter="none") == 60.0
+    # Tiny base with a huge multiplier stays bounded through BOTH exits: the
+    # log bound (cap/base finite -> cap) and the OverflowError belt (ln of an
+    # overflowing cap/base -> inf sends it to the product path, which then
+    # cannot represent mult ** exp).
+    assert (
+        compute_backoff(2, base_delay=1e-300, max_delay=60.0, multiplier=1e200, jitter="none")
+        == 60.0
+    )
+    assert (
+        compute_backoff(2, base_delay=1e-300, max_delay=1e308, multiplier=1e200, jitter="none")
+        == 1e308
+    )
+
+    # Randomized extreme-input invariant across all jitter modes: the result
+    # always stays inside [0.0, max_delay] and never raises OverflowError.
+    fuzz = random.Random(20270102)
+    caps = [1e-300, 1e-100, 1.0, 60.0, 1e150, 1e308]
+    bases = [0.0, 5e-324, 1e-300, 1.0, 1e150, 1e307, 1e308]
+    mults = [0.5, 1.0, 1.0 + 2**-52, 2.0, 10.0, 1e150, 1e307, 1e308]
+    attempts = [0, 1, 2, 3, 64, 65, 10**6, 10**9, 10**18]
+    for _ in range(500):
+        cap = fuzz.choice(caps)
+        base = min(fuzz.choice(bases), cap)  # keep base <= cap legal
+        mult = fuzz.choice(mults)
+        attempt = fuzz.choice(attempts)
+        mode = fuzz.choice(("none", "equal", "full"))
+        value = compute_backoff(
+            attempt, base_delay=base, max_delay=cap, multiplier=mult, jitter=mode, rng=fuzz
+        )
+        assert 0.0 <= value <= cap, (attempt, base, cap, mult, mode, value)
+
 
 def test_token_bucket_fifo_and_timeout() -> None:
     async def _run() -> None:
