@@ -8,6 +8,13 @@ Versions are tagged `v<version>` and published automatically as GitHub Releases
 (`.github/workflows/release.yml`) whenever `pyproject.toml` or this file changes
 on `main`/`master`.
 
+## [v0.2.5] - 2027-01-02
+
+### Changed
+
+- docs: rewrite beginner-friendly READMEs and disable Streamlit usage stats
+- new readme.md
+
 ## [v0.2.4] - 2027-01-02
 
 ### Changed
@@ -49,6 +56,8 @@ on `main`/`master`.
 
 - Initial versioned release of `uv-spark`: the cross-platform, zero-dependency `bootstrap.py` / `bootstrap.ps1` project scaffolder with byte-for-byte identical outputs from both entrypoints, six full UI stacks plus a CLI core (Streamlit, Textual, FastAPI, Desktop, Mobile/Flet, Gradio), offline quality gates (`ruff check`, `ruff format --check`, `compileall`, `pytest`, local `pre-commit` hooks), AI-agent guardrails (`AGENTS.md` + ADR-0001), native installer builders (Inno Setup, `.dmg`, `.deb`, shell), and the parity + lifecycle guard suites (`tests/test_bootstrapper_parity.py`, `tests/test_bootstrapper_lifecycle.py`).
 - **Maintainer release automation** (repo-scoped, ported from the `llm-eval-lab` maintainer workflow): `pyproject.toml` as the single version anchor, the root `justfile` (`uv run just` -> default/test/lint/fmt/check/bump) exposing the idempotent `scripts/bump.py` engine as `uv run just bump` (uv version sync + commit-log-derived CHANGELOG scaffolding + version-guard verification), dynamic version-sync guards in `tests/test_repo_version.py` (expectations always read from `pyproject.toml` via `tomllib`, never hardcoded), and the two-way `.github/workflows/release.yml` GitHub Releases automation - it creates the Release for a new `v<version>` tag and refreshes the notes of an already-published Release whenever `CHANGELOG.md` is refined after the tag.
+
+[v0.2.5]: https://github.com/ismailozbakir/uv-spark/releases/tag/v0.2.5
 
 [v0.2.4]: https://github.com/ismailozbakir/uv-spark/releases/tag/v0.2.4
 
