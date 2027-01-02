@@ -35,6 +35,8 @@ def test_validation_guards() -> None:
         TokenBucket(float("nan"), 5.0)
     with pytest.raises(ValueError):
         RetryConfig(base_delay=10.0, max_delay=5.0)
+    with pytest.raises(ValueError, match="multiplier must be >= 1.0"):
+        RetryConfig(multiplier=0.5)
     with pytest.raises(TypeError):
         WorkerPoolConfig(num_workers=False)
 
@@ -55,6 +57,11 @@ def test_compute_backoff_modes() -> None:
     # hemen hata vermelidir (fail fast).
     with pytest.raises(ValueError, match="jitter must be 'full', 'equal', or 'none'"):
         compute_backoff(1, base_delay=1.0, max_delay=10.0, jitter="ful")
+
+    # A multiplier below 1.0 would shrink the delay instead of backing off;
+    # compute_backoff rejects it with the same contract RetryConfig enforces.
+    with pytest.raises(ValueError, match="multiplier must be >= 1.0"):
+        compute_backoff(2, base_delay=8.0, max_delay=60.0, multiplier=0.5, jitter="none")
 
     # --- Overflow boundary cases -------------------------------------------
     # mult ** attempt explodes with OverflowError for huge multipliers long
@@ -110,7 +117,8 @@ def test_compute_backoff_modes() -> None:
     fuzz = random.Random(20270102)
     caps = [1e-300, 1e-100, 1.0, 60.0, 1e150, 1e308]
     bases = [0.0, 5e-324, 1e-300, 1.0, 1e150, 1e307, 1e308]
-    mults = [0.5, 1.0, 1.0 + 2**-52, 2.0, 10.0, 1e150, 1e307, 1e308]
+    # 0.5 is gone from the grid: multiplier < 1.0 is now rejected outright.
+    mults = [1.0, 1.0 + 2**-52, 2.0, 10.0, 1e150, 1e307, 1e308]
     attempts = [0, 1, 2, 3, 64, 65, 10**6, 10**9, 10**18]
     for _ in range(500):
         cap = fuzz.choice(caps)

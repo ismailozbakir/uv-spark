@@ -198,6 +198,8 @@ class RetryConfig:
         object.__setattr__(
             self, "multiplier", _validate_positive_number(self.multiplier, "multiplier")
         )
+        if self.multiplier < 1.0:
+            raise ValueError(f"multiplier must be >= 1.0, got {self.multiplier!r}")
         if self.jitter not in ("full", "equal", "none"):
             raise ValueError(f"jitter must be 'full', 'equal', or 'none', got {self.jitter!r}")
         if self.base_delay > self.max_delay:
@@ -433,6 +435,8 @@ def compute_backoff(
     base = _validate_non_negative_number(base_delay, "base_delay")
     cap = _validate_positive_number(max_delay, "max_delay")
     mult = _validate_positive_number(multiplier, "multiplier")
+    if mult < 1.0:
+        raise ValueError(f"multiplier must be >= 1.0, got {multiplier!r}")
     if base > cap:
         raise ValueError("base_delay cannot exceed max_delay")
     # Overflow-safe growth: bound the product in log space BEFORE any
@@ -442,7 +446,7 @@ def compute_backoff(
     # ever compared to the cap, so ``math.isfinite`` could never rescue it.
     if base == 0.0:
         raw = 0.0
-    elif attempt == 0 or mult <= 1.0:
+    elif attempt == 0 or mult == 1.0:
         raw = min(cap, base)
     else:
         # Permanent log-space form: nothing but the final result is ever
